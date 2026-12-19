@@ -6,6 +6,34 @@ It supports Cohere Transcribe and NVIDIA Parakeet backends.
 The service accepts buffered and streaming audio. It returns
 Deepgram-compatible transcripts, words, utterances, and paragraphs.
 
+## Test Results
+
+Benchmarked EC2-to-EC2 in AWS `us-west-2c` (`c7i.2xlarge` load runner ->
+`g6e.8xlarge` with 1× NVIDIA L40S 46 GB) against AWS Transcribe Streaming on
+the Salford University Harvard Speech Corpus (`HARVARD_72`: 1 clip from each of
+the 72 lists; `HARVARD_720`: all 720 clips / `5,745` words).
+
+### Single-Stream Comparison (`HARVARD_72`, `c = 1`)
+
+| Metric | Wavey Zero-ONNX CUDA (`standalone`, 8 streams) | Wavey Zero-ONNX CUDA (3-proc, 4 streams) | Wavey ONNX/CUDA (3-proc, 2 sessions) | AWS Transcribe (`us-west-2`) |
+| --- | ---: | ---: | ---: | ---: |
+| **Wall Time (72 clips)** | **1.00 s** (**55× faster than AWS**) | 6.01 s (9.2× faster) | 9.01 s | 55.06 s |
+| **Mean Response Latency** | **6.00 ms** (5–7 ms) | 63.6 ms | 98.1 ms | 437.7 ms |
+| **Single-Stream RTFx** | **205.0×** | 34.18× | 22.78× | 3.73× |
+| **GPU VRAM** | 3,483 MiB | **2,561 MiB** | 7,069 MiB | Managed |
+| **WER** | 3.48% | 3.48% | 3.65% | **1.57%** |
+| **Mean Edit Distance** | 0.65 | 0.65 | 0.67 | **0.35** |
+
+### Full Corpus & Single-L40S Saturation (`ASR_API_ROLE=standalone`, 8 CUDA Streams)
+
+- **Full `HARVARD_720` (`c = 1`):** `720 / 720` completed in **`5.01 s`** (`407.7×` RTFx, **`5.98 ms`** mean latency, **`2.61%` WER**, `86.8%` exact sentence match).
+- **Networked HTTP/2 Saturation (`c = 16`):** **`1,292.9×` aggregate RTFx** (`3,200 / 3,200` OK in `7.01 s`, `25.34 ms` mean latency, **`99%` GPU utilization**, `307.9 W`, `3,483 MiB` VRAM, **`0` errors** across `10,800+` requests).
+- **Raw In-Process GPU Ceiling (8 streams):** **`1,694.6×` RTFx** (`597.8 clips/s`, `13.38 ms` mean / `15.02 ms` p95), outperforming 4-process CUDA MPS (`1,328.4×` RTFx) by **+27.6%** while sharing a single `1.26 GB` weights copy in VRAM/L2 (note: L40S does not support hardware MIG).
+- **Cold Load & Parity:** `886 ms` cold load to GPU with zero ONNX Runtime, zero TensorRT, and `0.99997+` cosine similarity / `16 / 16` exact token parity vs. NeMo PyTorch FP32.
+
+Full report, stage-by-stage parity table, latency distributions, and scaling runs:
+**[AWS Transcribe vs. Wavey ASR Benchmark (2026-12-19)](docs/aws-transcribe-vs-wavey-asr-benchmark-2026-12-19.md)**
+
 ## Supported Transports
 
 The service supports these `/v1/listen` transports:
@@ -36,6 +64,7 @@ Ingress -- raw request --> Decoder -- mono 16 kHz f32 --> Worker
 
 | Role | Responsibility |
 | --- | --- |
+| `standalone` | Single-process mode combining ingress, audio decode, and direct in-process inference (zero localhost HTTP hops). |
 | `ingress` | Accept requests and store request streams. Return worker responses to clients. |
 | `decoder` | Claim request streams. Decode, downmix, and resample audio. |
 | `worker` | Claim decoded PCM. Run the selected ASR backend. Build the API response. |
@@ -629,43 +658,15 @@ The decoder stores canonical PCM in the `decoded` lane.
 
 Point-in-time measurements support these deployment choices:
 
-- Native zero-ONNX CUDA (`crates/asr-cuda`) is the NVIDIA Parakeet TDT path:
-  `4.58 ms` GPU inference per 2.47s clip (`539.6×` realtime), `2,561 MiB` VRAM
-  for 4 concurrent streams, and `< 0.9 s` cold load with zero TensorRT cache.
+- Native zero-ONNX CUDA (`crates/asr-cuda`) with `ASR_API_ROLE=standalone` is
+  the NVIDIA Parakeet TDT path: see [Test Results](#test-results) and the full
+  [AWS Transcribe vs. Wavey ASR Benchmark (2026-12-19)](docs/aws-transcribe-vs-wavey-asr-benchmark-2026-12-19.md)
+  for end-to-end L40S numbers (`1,292.9×` networked RTFx, `5.98 ms` mean
+  latency, `< 0.9 s` cold load, zero TensorRT cache).
 - Cohere TensorRT is the NVIDIA Cohere path.
 - Cohere MLX is the Apple Silicon path.
 - Use one MLX worker on a shared Apple GPU.
 - Use full-float CUDA for the current Parakeet CTC server artifact.
-
-### AWS Transcribe vs. Wavey ASR (December 19, 2026 — AWS `us-west-2c`, L40S)
-
-Benchmarked EC2-to-EC2 from a separate `c7i.2xlarge` runner against a
-`g6e.8xlarge` (1× L40S) running `asr-api` and AWS Transcribe Streaming in
-`us-west-2` on the Salford University Harvard Speech Corpus (720 clips split
-with `harvard-lines` + `mel-spec`):
-
-| Metric (`HARVARD_72`, `c = 1`) | Wavey Hand-Tuned CUDA (L40S) | Wavey ONNX/CUDA (L40S) | AWS Transcribe (`us-west-2`) |
-| --- | ---: | ---: | ---: |
-| **GPU VRAM** | **2,561 MiB** (4 streams) | 7,069 MiB (2 sessions) | Managed |
-| **Wall Time (72 clips)** | **6.01 s** (**9.2× faster than AWS**) | 9.01 s | 55.06 s |
-| **Single-Stream RTFx** | **34.18×** | 22.78× | 3.73× |
-| **Mean TTFB** | 30.8 ms | **26.7 ms** | 225.1 ms |
-| **Mean Response Latency** | **63.6 ms** | 98.1 ms | 437.7 ms |
-| **WER** | 3.48% | 3.65% | **1.57%** |
-| **Mean Edit Distance** | 0.65 | 0.67 | **0.35** |
-
-Full 720-clip sweep (`5,745` words) on Wavey Hand-Tuned CUDA completed `720/720`
-at **`2.61%` WER** (`86.8%` exact sentence match). With the single-process
-`ASR_API_ROLE=standalone` fast path (`8` CUDA streams, `3,483 MiB` VRAM,
-`DECODE_BLOCKS = 32`, zero localhost HTTP hops), EC2-to-EC2 HTTPS/HTTP2 latency
-dropped to **`5.98 ms`** mean (`720` clips in **`5.01 s`**, `407.7×` single-stream
-RTFx; `72` clips in **`1.00 s`** — **55× faster than AWS Transcribe**) and scaled
-to **`1,292.9×` RTFx** at `c = 16` (**`99%` L40S GPU util**, `307.9 W`, `0` errors;
-raw in-process 8-stream ceiling: **`1,694.6×` RTFx** / `597.8 clips/s`, vs.
-`1,328.4×` under 4-process CUDA MPS; note L40S does not support hardware MIG).
-
-See [AWS Transcribe vs. Wavey ASR Benchmark](docs/aws-transcribe-vs-wavey-asr-benchmark-2026-12-19.md)
-for the complete stage-by-stage parity table, latency breakdown, and scaling runs.
 
 On July 28, 2026, one RTX 4000 Ada host processed a metadata-defined PCM corpus.
 The corpus contained `249` sources and `42.442` hours of audio.

@@ -55,20 +55,20 @@ PyTorch FP32 reference tensors (20 warm runs after 5 warmups):
 
 Single-stream deterministic benchmark (`concurrency = 1`, 72 clips, `575` words):
 
-| Metric | Wavey Hand-Tuned CUDA (L40S, 4 streams) | Wavey ONNX/CUDA (L40S, 2 sessions) | AWS Transcribe Streaming (`us-west-2`, burst) |
-| --- | ---: | ---: | ---: |
-| **OK / Total** | 72 / 72 | 72 / 72 | 72 / 72 |
-| **GPU VRAM Footprint** | **2,561 MiB** | 7,069 MiB | Managed |
-| **Total Wall Time (72 clips)** | **6.01 s** (**9.2× faster than AWS**) | 9.01 s | 55.06 s |
-| **Single-Stream Run RTFx** | **34.18×** | 22.78× | 3.73× |
-| **TTFB (mean / min–max)** | 30.8 ms (4–90 ms) | **26.7 ms** (6–85 ms) | 225.1 ms (175–321 ms) |
-| **Response Latency (mean / min–max)** | **63.6 ms** (45–104 ms) | 98.1 ms (49–161 ms) | 437.7 ms (175–810 ms) |
-| **WER** | 3.48% (20 / 575) | 3.65% (21 / 575) | **1.57%** (9 / 575) |
-| **CER** | 1.67% (46 / 2,757) | 1.70% (47 / 2,757) | **0.91%** (25 / 2,757) |
-| **Exact Sentence Match** | 60 / 72 (83.3%) | 60 / 72 (83.3%) | **67 / 72** (93.1%) |
-| **Mean Normalized Edit Distance** | 0.65 chars | 0.67 chars | **0.35** chars |
+| Metric | Wavey Zero-ONNX CUDA (`standalone`, 8 streams) | Wavey Zero-ONNX CUDA (3-proc, 4 streams) | Wavey ONNX/CUDA (3-proc, 2 sessions) | AWS Transcribe Streaming (`us-west-2`, burst) |
+| --- | ---: | ---: | ---: | ---: |
+| **OK / Total** | 72 / 72 | 72 / 72 | 72 / 72 | 72 / 72 |
+| **GPU VRAM Footprint** | 3,483 MiB | **2,561 MiB** | 7,069 MiB | Managed |
+| **Total Wall Time (72 clips)** | **1.00 s** (**55× faster than AWS**) | 6.01 s (9.2× faster) | 9.01 s | 55.06 s |
+| **Single-Stream Run RTFx** | **205.0×** | 34.18× | 22.78× | 3.73× |
+| **Mean Response Latency** | **6.00 ms** (5–7 ms) | 63.6 ms (45–104 ms) | 98.1 ms (49–161 ms) | 437.7 ms (175–810 ms) |
+| **Mean TTFB** | **~6 ms** | 30.8 ms (4–90 ms) | 26.7 ms (6–85 ms) | 225.1 ms (175–321 ms) |
+| **WER** | 3.48% (20 / 575) | 3.48% (20 / 575) | 3.65% (21 / 575) | **1.57%** (9 / 575) |
+| **CER** | 1.67% (46 / 2,757) | 1.67% (46 / 2,757) | 1.70% (47 / 2,757) | **0.91%** (25 / 2,757) |
+| **Exact Sentence Match** | 60 / 72 (83.3%) | 60 / 72 (83.3%) | 60 / 72 (83.3%) | **67 / 72** (93.1%) |
+| **Mean Normalized Edit Distance** | 0.65 chars | 0.65 chars | 0.67 chars | **0.35** chars |
 
-*Note: 4 of the word errors on every engine came from clip `441`, where the VAD split clipped the first three words. Excluding `441`, WER on `HARVARD_72` was `2.78%` for Wavey CUDA vs. `0.87%` for AWS Transcribe.*
+*Note: 4 of the word errors on every engine came from clip `441`, where the VAD split clipped the first three words. Excluding `441`, WER on `HARVARD_72` was `2.78%` for Wavey CUDA vs. `0.87%` for AWS Transcribe. Across the full 720-clip `HARVARD_720` corpus (`5,745` words), Wavey Zero-ONNX CUDA achieved **`2.61%` WER** (`86.8%` exact sentence match).*
 
 ## Saturation & Scaling on 1× NVIDIA L40S (`ASR_API_ROLE=standalone`)
 
