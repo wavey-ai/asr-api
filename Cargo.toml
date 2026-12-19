@@ -40,15 +40,13 @@ cohere-mlx = [
 ]
 parakeet-backend = [
     "gpu-backend",
-    "dep:asr-onnx",
-    "dep:mel_spec",
-    "dep:rustfft",
+    "dep:asr-cuda",
 ]
 audio-decoder = ["dep:av-api", "dep:soundkit", "dep:soundkit-decoder"]
 
 [dependencies]
 anyhow = "1.0"
-asr-onnx = { path = "../asr-onnx", optional = true }
+asr-cuda = { path = "crates/asr-cuda", optional = true }
 async-trait = "0.1"
 av-api = { git = "https://github.com/wavey-ai/av-api.git", branch = "main", optional = true }
 bytes = "1"

@@ -76,12 +76,11 @@ Model tensor operations use ONNX Runtime or MLX.
 | Request and response handoff | Rust `upload-response` integration |
 | Codec decode and resampling | Rust SoundKit integration |
 | Windowing and overlap removal | Rust |
-| Cohere and Parakeet mel features | Rust |
-| ONNX session scheduling | Rust |
-| Token generation loops | Rust, except the Cohere MLX loop |
-| Word timestamp mapping | Rust |
-| Parakeet and Cohere ONNX graphs | ONNX Runtime execution providers |
+| Cohere mel features | Rust |
+| Parakeet mel features, encoder, and TDT decode | Native CUDA (`crates/asr-cuda`, zero ONNX) |
+| Cohere ONNX graphs | ONNX Runtime execution providers |
 | Cohere Apple GPU graph | Swift and MLX, controlled by Rust |
+| Word timestamp mapping | Rust |
 
 Python is required for model export and validation only.
 Python is not part of the serving process.
@@ -95,67 +94,54 @@ Python is not part of the serving process.
 | --- | --- | --- | --- |
 | Cohere | ONNX | `cohere-backend` | CPU, CUDA, TensorRT, or CoreML |
 | Cohere | MLX | `cohere-mlx` | Apple MLX and Metal |
-| Parakeet TDT | ONNX | `parakeet-backend` | CPU, CUDA, or TensorRT |
+| Parakeet TDT | Native CUDA (zero ONNX) | `parakeet-backend` | Hand-tuned CUDA (`sm_89` / `cuBLAS` BF16 Tensor Cores) |
 
 `ASR_MODEL_PROVIDER=auto` selects Cohere.
 Cohere ONNX is the default when the build contains `cohere-backend`.
 
-## Parakeet TDT Runtime
+## Parakeet TDT Runtime (Zero-ONNX Hand-Tuned CUDA)
 
-The serving model is NVIDIA Parakeet TDT 0.6B v3.
-The export process loads the NeMo model and writes five ONNX graphs.
+The serving model is NVIDIA Parakeet TDT 0.6B v3 running on Wavey's native
+CUDA engine in [`crates/asr-cuda`](crates/asr-cuda) — with **no ONNX Runtime,
+no TensorRT, and no Python at runtime**.
 
-| File | Function |
-| --- | --- |
-| `encoder.onnx` | Convert a complete mel window into acoustic frames. |
-| `decoder.onnx` | Run the recurrent prediction network. Update its hidden states. |
-| `joint.enc.onnx` | Project encoder output into the joint-network space. |
-| `joint.pred.onnx` | Project decoder output into the joint-network space. |
-| `joint.joint_net.onnx` | Produce token and duration logits. |
+Pack the weights once from a `.nemo` archive:
 
-The exporter also writes `tokens.txt`, `vocab.txt`, and `export.json`.
-See [`../asr-onnx/export/export_parakeet_tdt.py`](../asr-onnx/export/export_parakeet_tdt.py).
+```bash
+python3 scripts/export-parakeet-cuda-weights.py \
+  --model-name nvidia/parakeet-tdt-0.6b-v3 \
+  --output-dir models/parakeet-tdt-0.6b-v3-cuda
+```
 
-### Parakeet Frontend
+This writes a single 64-byte-aligned `weights.bin` (`~1.26 GB`, BF16 GEMMs,
+stacked QKV `[3072, 1024]`, BatchNorm folded into depthwise conv weights, and
+pre-summed LSTM biases) plus `tokens.txt` and `vocab.txt`.
 
-Rust computes the NeMo-compatible frontend with `mel-spec`.
-The frontend includes these operations:
+### Stages (All GPU-Resident)
 
-- pre-emphasis;
-- centered FFT frames;
-- Slaney mel filters;
-- log energy;
-- per-feature normalization;
-- sparse filterbank projection;
-- reusable FFT scratch storage.
+1. **Stage 0 — GPU Mel Frontend:** Fused pre-emphasis, 512-point shared-memory
+   radix-2 FFT, exact NeMo Hann window + Slaney 128-mel projection, log, and
+   unbiased per-feature normalization (`0.066 ms` on L40S, `cos = 1.000000`
+   vs. NeMo FP32).
+2. **Stage 1 — 8× ConvSubsampling + RelPosEmb:** Fused stride-2 depthwise
+   convs + BF16 pack (`0.081 ms`).
+3. **Stage 2 — 24× FastConformer Blocks:** Warp-parallel LayerNorm, `cuBLAS`
+   BF16 Tensor Core GEMMs, stacked QKV, FlashAttention-style online-softmax
+   relative-positional attention (no materialized `rel_shift` buffer), and
+   fused `DWConv1d(k=9) + Folded-BN + Swish` (`3.861 ms`).
+4. **Stage 3 — Joint Encoder Projection:** Single BF16 GEMM (`0.015 ms`).
+5. **Stage 4 — Cooperative GPU TDT Greedy Decode:** Entire 2-layer LSTM (`640`),
+   predictor linear, 8,198-way joint network, and token/duration argmax loop
+   runs inside one `cudaLaunchCooperativeKernel` with zero CPU↔GPU sync until
+   utterance completion (`0.554 ms`, all `24.1 MB` of decoder/joint weights
+   resident in L40S L2 cache).
 
-The default shape uses `128` mel features.
-The default FFT size is `512` samples.
-The window is `400` samples, and the hop is `160` samples.
+`ASR_ONNX_SESSIONS` configures the number of concurrent CUDA stream workspaces
+sharing the single loaded weights buffer in VRAM (e.g., `4` streams use
+`2,561 MiB` total VRAM vs. `7,069 MiB` for 2 ONNX sessions).
 
-### Parakeet Decode
-
-Rust runs the TDT decode policy around the ONNX graphs:
-
-1. Run the encoder for the complete feature window.
-2. Run the joint encoder projection once.
-3. Initialize the recurrent decoder states.
-4. Run the decoder for the current token.
-5. Run the joint predictor projection.
-6. Combine the encoder and predictor projections.
-7. Select the token and duration with argmax.
-8. Advance acoustic time by the predicted duration.
-9. Repeat until the encoded window is complete.
-10. Convert token emission positions to word timestamps.
-
-`asr-onnx` creates one session pool for each device.
-It can create multiple sessions for each device.
-The pool distributes jobs across devices and sessions.
-
-TensorRT selection is available for each split component.
-The default `asr-onnx` TensorRT set is `encoder,joint_enc`.
-
-See [`../asr-onnx/src/lib.rs`](../asr-onnx/src/lib.rs) for the decode loop.
+See [`crates/asr-cuda/cuda/parakeet_tdt.cu`](crates/asr-cuda/cuda/parakeet_tdt.cu)
+and [`crates/asr-cuda/src/lib.rs`](crates/asr-cuda/src/lib.rs).
 
 ## Parakeet CTC Runtime
 
@@ -305,19 +291,15 @@ scripts/setup-cohere-mlx-model.sh --login
 
 Omit `--login` when Hugging Face authentication is already available.
 
-### Parakeet TDT Bundle
+### Parakeet TDT Bundle (Native CUDA)
 
 The runtime requires these files:
 
-- `encoder.onnx`;
-- `decoder.onnx`;
-- `joint.enc.onnx`;
-- `joint.pred.onnx`;
-- `joint.joint_net.onnx`;
+- `weights.bin`;
 - `tokens.txt`.
 
-The ONNX files can refer to external `.onnx.data` files.
-Keep those data files beside their ONNX files.
+Generate them from `nvidia/parakeet-tdt-0.6b-v3` with
+`scripts/export-parakeet-cuda-weights.py`.
 
 ### Parakeet CTC Bundle
 
@@ -647,11 +629,40 @@ The decoder stores canonical PCM in the `decoded` lane.
 
 Point-in-time measurements support these deployment choices:
 
-- Cohere TensorRT is the NVIDIA throughput path.
+- Native zero-ONNX CUDA (`crates/asr-cuda`) is the NVIDIA Parakeet TDT path:
+  `4.58 ms` GPU inference per 2.47s clip (`539.6×` realtime), `2,561 MiB` VRAM
+  for 4 concurrent streams, and `< 0.9 s` cold load with zero TensorRT cache.
+- Cohere TensorRT is the NVIDIA Cohere path.
 - Cohere MLX is the Apple Silicon path.
 - Use one MLX worker on a shared Apple GPU.
 - Use full-float CUDA for the current Parakeet CTC server artifact.
-- Keep Cohere ONNX CPU and CoreML paths for comparison and validation.
+
+### AWS Transcribe vs. Wavey ASR (December 19, 2026 — AWS `us-west-2c`, L40S)
+
+Benchmarked EC2-to-EC2 from a separate `c7i.2xlarge` runner against a
+`g6e.8xlarge` (1× L40S) running `asr-api` and AWS Transcribe Streaming in
+`us-west-2` on the Salford University Harvard Speech Corpus (720 clips split
+with `harvard-lines` + `mel-spec`):
+
+| Metric (`HARVARD_72`, `c = 1`) | Wavey Hand-Tuned CUDA (L40S) | Wavey ONNX/CUDA (L40S) | AWS Transcribe (`us-west-2`) |
+| --- | ---: | ---: | ---: |
+| **GPU VRAM** | **2,561 MiB** (4 streams) | 7,069 MiB (2 sessions) | Managed |
+| **Wall Time (72 clips)** | **6.01 s** (**9.2× faster than AWS**) | 9.01 s | 55.06 s |
+| **Single-Stream RTFx** | **34.18×** | 22.78× | 3.73× |
+| **Mean TTFB** | 30.8 ms | **26.7 ms** | 225.1 ms |
+| **Mean Response Latency** | **63.6 ms** | 98.1 ms | 437.7 ms |
+| **WER** | 3.48% | 3.65% | **1.57%** |
+| **Mean Edit Distance** | 0.65 | 0.67 | **0.35** |
+
+Full 720-clip sweep (`5,745` words) on Wavey Hand-Tuned CUDA completed `720/720`
+in **`46.05 s`** (`44.32×` single-stream RTFx, **`2.61%` WER**, `86.8%` exact
+sentence match). Concurrency scaling reached **`139.4×` RTFx** at `c = 4` and
+**`282.2×` RTFx** at `c = 8` on one L40S. Because raw GPU execution is now
+`4.58 ms`, ~92% (`57 ms`) of the `62 ms` API response is the 3-process
+localhost HTTP polling handoff between `ingress`, `decoder`, and `worker`.
+
+See [AWS Transcribe vs. Wavey ASR Benchmark](docs/aws-transcribe-vs-wavey-asr-benchmark-2026-12-19.md)
+for the complete stage-by-stage parity table, latency breakdown, and scaling runs.
 
 On July 28, 2026, one RTX 4000 Ada host processed a metadata-defined PCM corpus.
 The corpus contained `249` sources and `42.442` hours of audio.
@@ -739,7 +750,8 @@ cargo test --no-default-features \
 
 ## Further Reading
 
+- [AWS Transcribe vs. Wavey ASR Benchmark (Zero-ONNX CUDA)](docs/aws-transcribe-vs-wavey-asr-benchmark-2026-12-19.md)
+- [NVIDIA Cohere PCM Benchmark](docs/nvidia-cohere-pcm-benchmark-2026-07-28.md)
 - [ASR Capability Inventory](docs/asr-capability-inventory.md)
 - [ASR MLX Bring-Up Findings](docs/asr-mlx-bringup-findings.md)
 - [macOS Native Inference Spike](docs/macos-native-inference-spike.md)
-- [`asr-onnx` export and runtime guide](../asr-onnx/README.md)
