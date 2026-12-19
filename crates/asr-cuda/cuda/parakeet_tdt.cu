@@ -34,7 +34,7 @@ constexpr int NUM_TOKENS_WITH_BLANK = 8193;
 constexpr int NUM_DURATIONS = 5;
 constexpr int JOINT_OUT = 8198;
 constexpr int MAX_SYM_PER_STEP = 10;
-constexpr int DECODE_BLOCKS = 128;
+constexpr int DECODE_BLOCKS = 32;
 constexpr int DECODE_THREADS = 256;
 
 #define CUDA_CHECK(call)                                                        \
@@ -886,10 +886,10 @@ __global__ void tdt_greedy_decode_cooperative_kernel(
             grid.sync();
 
             // Joint Predictor projection: 640 rows
-            if (global_warp < JOINT_HIDDEN) {
-                float acc = dot640_bf16_f32(w_pred + global_warp * PRED_HIDDEN, s.h1, lane);
+            for (int row = global_warp; row < JOINT_HIDDEN; row += total_warps) {
+                float acc = dot640_bf16_f32(w_pred + row * PRED_HIDDEN, s.h1, lane);
                 if (lane == 0) {
-                    s.pred[global_warp] = acc + b_pred[global_warp];
+                    s.pred[row] = acc + b_pred[row];
                 }
             }
             grid.sync();

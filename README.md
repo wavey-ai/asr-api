@@ -655,11 +655,14 @@ with `harvard-lines` + `mel-spec`):
 | **Mean Edit Distance** | 0.65 | 0.67 | **0.35** |
 
 Full 720-clip sweep (`5,745` words) on Wavey Hand-Tuned CUDA completed `720/720`
-in **`46.05 s`** (`44.32×` single-stream RTFx, **`2.61%` WER**, `86.8%` exact
-sentence match). Concurrency scaling reached **`139.4×` RTFx** at `c = 4` and
-**`282.2×` RTFx** at `c = 8` on one L40S. Because raw GPU execution is now
-`4.58 ms`, ~92% (`57 ms`) of the `62 ms` API response is the 3-process
-localhost HTTP polling handoff between `ingress`, `decoder`, and `worker`.
+at **`2.61%` WER** (`86.8%` exact sentence match). With the single-process
+`ASR_API_ROLE=standalone` fast path (`8` CUDA streams, `3,483 MiB` VRAM,
+`DECODE_BLOCKS = 32`, zero localhost HTTP hops), EC2-to-EC2 HTTPS/HTTP2 latency
+dropped to **`5.98 ms`** mean (`720` clips in **`5.01 s`**, `407.7×` single-stream
+RTFx; `72` clips in **`1.00 s`** — **55× faster than AWS Transcribe**) and scaled
+to **`1,292.9×` RTFx** at `c = 16` (**`99%` L40S GPU util**, `307.9 W`, `0` errors;
+raw in-process 8-stream ceiling: **`1,694.6×` RTFx** / `597.8 clips/s`, vs.
+`1,328.4×` under 4-process CUDA MPS; note L40S does not support hardware MIG).
 
 See [AWS Transcribe vs. Wavey ASR Benchmark](docs/aws-transcribe-vs-wavey-asr-benchmark-2026-12-19.md)
 for the complete stage-by-stage parity table, latency breakdown, and scaling runs.

@@ -25,6 +25,7 @@ pub enum AppRole {
     Ingress,
     Decoder,
     Worker,
+    Standalone,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -56,19 +57,19 @@ pub fn default_cohere_model_name() -> &'static str {
 
 impl AppRole {
     pub fn uses_asr_backend(self) -> bool {
-        matches!(self, Self::Worker)
+        matches!(self, Self::Worker | Self::Standalone)
     }
 
     pub fn uses_audio_decoder(self) -> bool {
-        matches!(self, Self::Decoder)
+        matches!(self, Self::Decoder | Self::Standalone)
     }
 
     pub fn serves_listen(self) -> bool {
-        matches!(self, Self::Ingress)
+        matches!(self, Self::Ingress | Self::Standalone)
     }
 
     pub fn exposes_upload_cache(self) -> bool {
-        matches!(self, Self::Ingress)
+        matches!(self, Self::Ingress | Self::Standalone)
     }
 }
 

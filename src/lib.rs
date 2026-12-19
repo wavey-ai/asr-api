@@ -140,21 +140,31 @@ pub async fn run(config: AppConfig) -> Result<()> {
     };
 
     #[cfg(feature = "gpu-backend")]
-    let worker_state = backend.map(|backend| Arc::new(WorkerState::new(config.clone(), backend)));
+    let direct_backend = if matches!(config.role, AppRole::Standalone) {
+        backend.clone()
+    } else {
+        None
+    };
+
+    #[cfg(feature = "gpu-backend")]
+    let worker_state = if matches!(config.role, AppRole::Worker) {
+        backend.map(|backend| Arc::new(WorkerState::new(config.clone(), backend)))
+    } else {
+        None
+    };
     #[cfg(feature = "audio-decoder")]
-    let decoder_state = if config.role.uses_audio_decoder() {
+    let decoder_state = if matches!(config.role, AppRole::Decoder) {
         Some(Arc::new(DecoderState::new(config.clone())))
     } else {
         None
     };
 
     #[cfg(any(feature = "gpu-backend", feature = "audio-decoder"))]
-    let _worker_handle = {
-        #[allow(unused_mut)]
-        let mut handle = None;
+    let _worker_handles = {
+        let mut handles = Vec::new();
         #[cfg(feature = "gpu-backend")]
         if matches!(config.role, AppRole::Worker) {
-            handle = Some(
+            handles.push(
                 worker_state
                     .as_ref()
                     .expect("worker role must have worker state")
@@ -164,7 +174,7 @@ pub async fn run(config: AppConfig) -> Result<()> {
         }
         #[cfg(feature = "audio-decoder")]
         if matches!(config.role, AppRole::Decoder) {
-            handle = Some(
+            handles.push(
                 decoder_state
                     .as_ref()
                     .expect("decoder role must have decoder state")
@@ -172,15 +182,21 @@ pub async fn run(config: AppConfig) -> Result<()> {
                     .spawn_remote_cache_worker(),
             );
         }
-        handle
+        handles
     };
 
     let upload_router = upload_service
         .as_ref()
         .map(|upload_service| Arc::new(UploadResponseRouter::new(upload_service.clone())));
-    let listen_ingress = upload_service
-        .as_ref()
-        .map(|upload_service| Arc::new(ListenIngress::new(config.clone(), upload_service.clone())));
+    let listen_ingress = upload_service.as_ref().map(|upload_service| {
+        #[allow(unused_mut)]
+        let mut ingress = ListenIngress::new(config.clone(), upload_service.clone());
+        #[cfg(feature = "gpu-backend")]
+        if let Some(b) = direct_backend.clone() {
+            ingress = ingress.with_direct_backend(b);
+        }
+        Arc::new(ingress)
+    });
     let listen_ws = listen_ingress
         .as_ref()
         .map(|ingress| Arc::new(ListenIngressWebSocketHandler::new(ingress.clone())));

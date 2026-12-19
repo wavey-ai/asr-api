@@ -1,4 +1,8 @@
-use crate::config::AppConfig;
+#[cfg(feature = "gpu-backend")]
+use crate::asr::AsrBackend;
+use crate::chunking::{AudioChunker, WordCommitter};
+use crate::config::{AppConfig, ASR_SAMPLE_RATE};
+use crate::deepgram::{build_response, AudioEncoding, ListenOptions};
 use crate::ids::ensure_request_id;
 use crate::protocol::{
     INTERNAL_REQUEST_ID_HEADER, INTERNAL_STREAMING_MODE_HEADER, INTERNAL_STREAMING_MODE_JSONL,
@@ -31,6 +35,8 @@ pub struct ListenIngress {
     config: AppConfig,
     cached: CachedIngress,
     service: Arc<UploadResponseService>,
+    #[cfg(feature = "gpu-backend")]
+    direct_backend: Option<Arc<AsrBackend>>,
 }
 
 #[derive(Clone)]
@@ -57,7 +63,15 @@ impl ListenIngress {
             config,
             cached,
             service,
+            #[cfg(feature = "gpu-backend")]
+            direct_backend: None,
         }
+    }
+
+    #[cfg(feature = "gpu-backend")]
+    pub fn with_direct_backend(mut self, backend: Arc<AsrBackend>) -> Self {
+        self.direct_backend = Some(backend);
+        self
     }
 
     pub async fn handle_listen(&self, req: Request<()>, body: BodyStream) -> HandlerResponse {
@@ -94,6 +108,17 @@ impl ListenIngress {
                 )
                 .await?;
                 return Ok(());
+            }
+            #[cfg(feature = "gpu-backend")]
+            if let Some(backend) = &self.direct_backend {
+                let resp = match self
+                    .handle_direct_http(&req, body, request_id, backend)
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(error) => error_response(classify_error(&error), error.to_string()),
+                };
+                return write_stream_error(&mut *stream_writer, resp).await;
             }
             let capacity = match self.ensure_worker_capacity().await {
                 Ok(capacity) => capacity,
@@ -165,6 +190,81 @@ impl ListenIngress {
         }
         .instrument(span)
         .await
+    }
+
+    #[cfg(feature = "gpu-backend")]
+    async fn handle_direct_http(
+        &self,
+        req: &Request<()>,
+        mut body: BodyStream,
+        request_id: i64,
+        backend: &Arc<AsrBackend>,
+    ) -> Result<HandlerResponse> {
+        let options = ListenOptions::from_request(req, &self.config);
+        let mut raw = Vec::new();
+        while let Some(chunk) = body.next().await {
+            let chunk = chunk.map_err(|e| anyhow::anyhow!("reading request body failed: {e}"))?;
+            raw.extend_from_slice(&chunk);
+        }
+        anyhow::ensure!(!raw.is_empty(), "request body did not include audio bytes");
+
+        let pcm = decode_direct_pcm(&raw, &options)?;
+        let duration_secs = pcm.len() as f64 / (ASR_SAMPLE_RATE as f64);
+
+        let chunk_samples = (self.config.chunk_seconds * ASR_SAMPLE_RATE as f32).round() as usize;
+        let overlap_samples =
+            (self.config.overlap_seconds * ASR_SAMPLE_RATE as f32).round() as usize;
+        let min_final_samples =
+            (self.config.final_min_seconds * ASR_SAMPLE_RATE as f32).round() as usize;
+        let mut chunker = AudioChunker::new(chunk_samples, overlap_samples, min_final_samples);
+        let stride_samples = chunker.stride_samples();
+        chunker.push(&pcm);
+
+        let mut windows = chunker.take_ready_windows();
+        if let Some(w) = chunker.take_final_window() {
+            windows.push(w);
+        }
+
+        let mut committer = WordCommitter::default();
+        let mut committed = Vec::new();
+        let mut fallback_parts = Vec::new();
+        for (seq, window) in windows.into_iter().enumerate() {
+            let win_len = window.samples.len();
+            let out = backend.transcribe_window(window.samples, seq as u32).await?;
+            let text = out.text.trim();
+            if !text.is_empty() {
+                fallback_parts.push(text.to_string());
+            }
+            let stable_samples = if window.is_final {
+                win_len
+            } else {
+                stride_samples
+            };
+            committed.extend(committer.commit(
+                window.start_sample,
+                stable_samples,
+                window.is_final,
+                &out.words,
+            ));
+        }
+
+        let fallback = fallback_parts.join(" ");
+        let payload = build_response(
+            request_id.to_string(),
+            String::new(),
+            duration_secs,
+            &committed,
+            &fallback,
+            &options,
+        );
+        let json_bytes = serde_json::to_vec(&payload)?;
+        Ok(HandlerResponse {
+            status: StatusCode::OK,
+            body: Some(Bytes::from(json_bytes)),
+            content_type: Some("application/json; charset=utf-8".into()),
+            headers: vec![("cache-control".into(), "no-store".into())],
+            etag: None,
+        })
     }
 
     pub async fn handle_listen_websocket(
@@ -663,6 +763,52 @@ async fn write_stream_error(
         stream_writer.send_data(body).await?;
     }
     stream_writer.finish().await
+}
+
+#[cfg(feature = "gpu-backend")]
+fn decode_direct_pcm(raw: &[u8], options: &ListenOptions) -> Result<Vec<f32>> {
+    // Fast path 1: raw linear16 16kHz mono PCM
+    if options.encoding == Some(AudioEncoding::Linear16) {
+        let sr = options.sample_rate_hz.unwrap_or(ASR_SAMPLE_RATE);
+        let ch = options.channels.max(1) as usize;
+        anyhow::ensure!(
+            sr == ASR_SAMPLE_RATE && ch == 1,
+            "standalone direct fast-path currently expects 16 kHz mono linear16 (got sr={sr}, ch={ch})"
+        );
+        let samples: Vec<f32> = raw
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+            .collect();
+        return Ok(samples);
+    }
+    // Fast path 2: uncompressed 16 kHz mono s16le WAV
+    if raw.len() >= 44 && &raw[0..4] == b"RIFF" && &raw[8..12] == b"WAVE" {
+        let mut off = 12usize;
+        let mut fmt = 0u16;
+        let mut ch = 0u16;
+        let mut sr = 0u32;
+        let mut bps = 0u16;
+        while off + 8 <= raw.len() {
+            let id = &raw[off..off + 4];
+            let sz = u32::from_le_bytes(raw[off + 4..off + 8].try_into().unwrap()) as usize;
+            off += 8;
+            let end = (off + sz).min(raw.len());
+            if id == b"fmt " && end >= off + 16 {
+                fmt = u16::from_le_bytes(raw[off..off + 2].try_into().unwrap());
+                ch = u16::from_le_bytes(raw[off + 2..off + 4].try_into().unwrap());
+                sr = u32::from_le_bytes(raw[off + 4..off + 8].try_into().unwrap());
+                bps = u16::from_le_bytes(raw[off + 14..off + 16].try_into().unwrap());
+            } else if id == b"data" && fmt == 1 && ch == 1 && sr == ASR_SAMPLE_RATE && bps == 16 {
+                let samples: Vec<f32> = raw[off..end]
+                    .chunks_exact(2)
+                    .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+                    .collect();
+                return Ok(samples);
+            }
+            off = end + (sz % 2);
+        }
+    }
+    anyhow::bail!("standalone direct mode requires encoding=linear16 (16kHz mono) or 16kHz mono PCM16 WAV")
 }
 
 fn anyhow_to_server_error(error: anyhow::Error) -> ServerError {

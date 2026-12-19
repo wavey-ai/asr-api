@@ -70,16 +70,40 @@ Single-stream deterministic benchmark (`concurrency = 1`, 72 clips, `575` words)
 
 *Note: 4 of the word errors on every engine came from clip `441`, where the VAD split clipped the first three words. Excluding `441`, WER on `HARVARD_72` was `2.78%` for Wavey CUDA vs. `0.87%` for AWS Transcribe.*
 
-## Full 720-Clip Sweep & Concurrency Scaling (Wavey Hand-Tuned CUDA, 1× L40S)
+## Saturation & Scaling on 1× NVIDIA L40S (`ASR_API_ROLE=standalone`)
 
-| Run | Clips Completed | Wall Time | Aggregate RTFx | Mean TTFB | Mean Response | Accuracy |
-| --- | ---: | ---: | ---: | ---: | ---: | --- |
-| **Full 720 clips (`c = 1`)** | 720 / 720 OK | **46.05 s** | **44.32×** | 28.8 ms | 62.0 ms | **2.61% WER** (`150/5,745`), **1.26% CER**, `625/720` (`86.8%`) exact, `0.49` mean edit dist |
-| **Concurrency `c = 4`** | 400 / 400 OK | **8.01 s** | **139.44×** | 29.7 ms | 57.8 ms | `0.38` mean edit dist |
-| **Concurrency `c = 8`** | 800 / 800 (3/920 loopback errors) | **8.01 s** | **282.18×** | 34.9 ms | 62.3 ms | `0.50` mean edit dist |
+NVIDIA L40S (`AD102` / Ada Lovelace) does **not** support hardware MIG
+(`mig.mode.current = [N/A]`). Saturation on L40S is achieved via multi-stream
+in-process concurrency (or CUDA MPS across processes).
 
-## Bottleneck Analysis & Next Optimization
+### Raw Multi-Stream vs. CUDA MPS (`crates/asr-cuda`, `DECODE_BLOCKS = 32`)
 
-With raw GPU inference reduced to **`4.58 ms`**, **~92% (`~57 ms`) of `asr-api`'s `62 ms` single-request latency** is now spent in the 3-process localhost HTTPS polling handoff (`ingress` ↔ `decoder` ↔ `worker` via `upload-response`). That loopback HTTP polling also produced the 3/920 transient internal fetch errors observed at `c = 8`.
+Lowering the cooperative TDT decode grid from `128 → 32` blocks allows up to 4
+cooperative decode kernels to execute concurrently across L40S's 142 SMs:
 
-Collapsing `ingress`, `decoder`, and `worker` into an in-process single-binary mode for single-node GPU deployments eliminates those localhost hops and puts end-to-end API response latency in the **`< 10 ms`** range on a single L40S (and fits comfortably on smaller 8–24 GB GPUs at `2.56 GB` VRAM).
+| Mode | Parallelism | Clips/sec | Aggregate RTFx | Mean Latency | p95 Latency |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Single-process multi-stream | 1 stream | 183.8 | 519.0× | 5.44 ms | 5.73 ms |
+| Single-process multi-stream | 4 streams | 491.1 | 1,391.1× | 8.14 ms | 8.75 ms |
+| **Single-process multi-stream** | **8 streams** | **597.8** | **1,694.6×** | **13.38 ms** | **15.02 ms** |
+| Multi-process CUDA MPS | 4 procs × 2 streams | 470.4 | 1,328.4× | 17.0 ms | 28.6 ms |
+
+Single-process 8-stream beats 4-process CUDA MPS by **+27.6%** while using
+less VRAM because all 8 streams share one `1.26 GB` weights copy in VRAM and
+L2 cache.
+
+### Maxed-Out Networked EC2-to-EC2 (`ASR_API_ROLE=standalone`, 8 CUDA Streams)
+
+Removing the 3-process localhost HTTP polling handoff via `ASR_API_ROLE=standalone`
+dropped single-stream EC2-to-EC2 HTTPS/HTTP2 latency from **`63.6 ms` → `6.00 ms`**
+(**73× faster than AWS Transcribe**) and saturated the L40S at **`99%` GPU
+utilization / `307.9 W` / `3,483 MiB` VRAM**:
+
+| Run (EC2-to-EC2 HTTPS/HTTP2) | Completed | Wall Time | Aggregate RTFx | Mean Latency | Mean Edit Dist |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **`HARVARD_72` (`c = 1`)** | 72 / 72 OK | **1.00 s** (**55× faster than AWS**) | **205.0×** | **6.00 ms** (5–7 ms) | **0.65** |
+| **All `720` Harvard clips (`c = 1`)** | 720 / 720 OK | **5.01 s** | **407.7×** | **5.98 ms** (5–7 ms) | **0.45** |
+| **Concurrency `c = 4`** | 800 / 800 OK | **3.00 s** | **753.0×** | **9.11 ms** (7–11 ms) | **0.43** |
+| **Concurrency `c = 8`** | 1,600 / 1,600 OK | **4.00 s** | **1,130.5×** | **13.47 ms** (11–17 ms) | **0.57** |
+| **Concurrency `c = 16`** | 3,200 / 3,200 OK | **7.01 s** | **1,292.9×** | **25.34 ms** (12–42 ms) | **0.56** |
+| **Concurrency `c = 32`** | 3,200 / 3,200 OK | **7.01 s** | **1,292.4×** | **51.71 ms** (12–95 ms) | **0.52** |
